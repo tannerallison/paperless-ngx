@@ -40,6 +40,7 @@ from documents.models import Tag
 from documents.permissions import PermissionsSpec
 from documents.permissions import set_permissions_for_objects
 from documents.plugins.helpers import DocumentsStatusManager
+from documents.tag_hierarchy import TagHierarchy
 from documents.tasks import bulk_update_documents
 from documents.tasks import consume_file
 from documents.tasks import remove_document_from_index
@@ -75,6 +76,12 @@ class SourceModeChoices:
 class ResolvedDocPair(NamedTuple):
     root_doc: Document
     source_doc: Document
+
+
+class TagMergePlan(NamedTuple):
+    hierarchy: TagHierarchy
+    changed_tag_ids: set[int]
+    affected_tag_ids: set[int]
 
 
 @shared_task(bind=True)
@@ -248,6 +255,121 @@ def add_tag(
         _finish_metadata_edit(list(affected_docs), update_callback)
 
     return "OK"
+
+
+def merge_tags(
+    source_ids: set[int],
+    target_id: int,
+) -> Literal["OK"]:
+    if not source_ids or target_id in source_ids:
+        raise ValueError("A merge requires source tags distinct from the target tag")
+
+    DocumentTagRelationship = Document.tags.through
+    with transaction.atomic():
+        plan = build_tag_merge_plan(source_ids, target_id)
+        if tag_merge_exceeds_depth(plan):
+            raise ValueError("The resulting tag hierarchy exceeds maximum depth")
+
+        source_document_ids = set(
+            DocumentTagRelationship.objects.filter(tag_id__in=source_ids)
+            .values_list("document_id", flat=True)
+            .distinct(),
+        )
+        affected_document_ids = set(source_document_ids)
+        impacted_relationships = list(
+            DocumentTagRelationship.objects.filter(
+                tag_id__in=plan.affected_tag_ids,
+            ).values_list("document_id", "tag_id"),
+        )
+        affected_document_ids.update(
+            document_id for document_id, _ in impacted_relationships
+        )
+
+        to_create = {
+            (document_id, tag_id)
+            for document_id, assigned_tag_id in impacted_relationships
+            for tag_id in plan.hierarchy.with_ancestors([assigned_tag_id])
+            if tag_id not in source_ids
+        }
+        target_tag_ids = plan.hierarchy.with_ancestors([target_id])
+        to_create.update(
+            (document_id, tag_id)
+            for document_id in source_document_ids
+            for tag_id in target_tag_ids
+        )
+
+        if to_create:
+            DocumentTagRelationship.objects.bulk_create(
+                [
+                    DocumentTagRelationship(document_id=document_id, tag_id=tag_id)
+                    for document_id, tag_id in to_create
+                ],
+                ignore_conflicts=True,
+                batch_size=1000,
+            )
+
+        changed_tags = list(Tag.objects.filter(pk__in=plan.changed_tag_ids))
+        for tag in changed_tags:
+            tag.tn_parent_id = plan.hierarchy.parents[tag.pk]
+        if changed_tags:
+            Tag.objects.bulk_update(changed_tags, ["tn_parent"])
+
+        DocumentTagRelationship.objects.filter(tag_id__in=source_ids).delete()
+        Tag.objects.filter(pk__in=source_ids).delete()
+
+        if affected_document_ids:
+            updated_document_ids = list(affected_document_ids)
+            transaction.on_commit(
+                lambda: _finish_metadata_edit(updated_document_ids, None),
+            )
+
+    return "OK"
+
+
+def build_tag_merge_plan(source_ids: set[int], target_id: int) -> TagMergePlan:
+    hierarchy = Tag.get_hierarchy()
+    target_parent_id = hierarchy.parents[target_id]
+    target_ancestors = set(hierarchy.ancestors(target_parent_id))
+    source_ancestors = [
+        tag_id
+        for tag_id in hierarchy.ancestors(target_parent_id)
+        if tag_id in source_ids
+    ]
+    target_moved = bool(source_ancestors)
+    if target_moved:
+        target_parent_id = hierarchy.parents[source_ancestors[0]]
+
+    parent_ids = hierarchy.parents.copy()
+    child_ids = {
+        tag_id
+        for tag_id, parent_id in parent_ids.items()
+        if parent_id in source_ids and tag_id not in source_ids
+    }
+    changed_tag_ids = child_ids - {target_id}
+    for child_id in changed_tag_ids:
+        parent_ids[child_id] = (
+            target_parent_id if child_id in target_ancestors else target_id
+        )
+    if target_moved:
+        parent_ids[target_id] = target_parent_id
+        changed_tag_ids.add(target_id)
+
+    for source_id in source_ids:
+        parent_ids.pop(source_id, None)
+
+    affected_tag_ids = hierarchy.with_descendants(changed_tag_ids) - source_ids
+    return TagMergePlan(
+        TagHierarchy(parent_ids.items()),
+        changed_tag_ids,
+        affected_tag_ids,
+    )
+
+
+def tag_merge_exceeds_depth(plan: TagMergePlan) -> bool:
+    return any(
+        len(plan.hierarchy.ancestors(tag_id)) + 1 > Tag.MAX_NESTING_DEPTH
+        for tag_id in plan.affected_tag_ids
+    )
 
 
 def remove_tag(

@@ -1,9 +1,13 @@
 import { DatePipe } from '@angular/common'
 import { provideHttpClient, withInterceptorsFromDi } from '@angular/common/http'
-import { provideHttpClientTesting } from '@angular/common/http/testing'
+import {
+  HttpTestingController,
+  provideHttpClientTesting,
+} from '@angular/common/http/testing'
+import { EventEmitter } from '@angular/core'
 import { ComponentFixture, TestBed } from '@angular/core/testing'
 import { FormsModule, ReactiveFormsModule } from '@angular/forms'
-import { NgbPaginationModule } from '@ng-bootstrap/ng-bootstrap'
+import { NgbModal, NgbPaginationModule } from '@ng-bootstrap/ng-bootstrap'
 import { of } from 'rxjs'
 import { IfPermissionsDirective } from 'src/app/directives/if-permissions.directive'
 import { SortableDirective } from 'src/app/directives/sortable.directive'
@@ -142,5 +146,180 @@ describe('TagListComponent', () => {
 
     component.clearSelection()
     expect(component.selectedObjects.size).toBe(0)
+  })
+
+  it('should not send the selected target as a merge source', () => {
+    const tags = [
+      { id: 1, name: 'Source one' },
+      { id: 2, name: 'Selected target' },
+      { id: 3, name: 'Other target' },
+    ]
+    jest.spyOn(tagService, 'list').mockReturnValue(of({ results: tags } as any))
+    const mergeRequested = new EventEmitter<number>()
+    const modal = {
+      componentInstance: {
+        buttonsEnabled: { set: jest.fn() },
+        mergeRequested,
+      },
+      close: jest.fn(),
+    }
+    jest.spyOn(TestBed.inject(NgbModal), 'open').mockReturnValue(modal as any)
+    const mergeTagsSpy = jest
+      .spyOn(tagService, 'mergeTags')
+      .mockReturnValue(of({ result: 'ok' }))
+
+    component.selectedObjects = new Set([1, 2])
+    component.mergeSelectedTags()
+    mergeRequested.emit(2)
+
+    expect(mergeTagsSpy).toHaveBeenCalledWith(2, [1])
+  })
+
+  it('should deduplicate nested tags while preserving descendants of duplicate tags', () => {
+    const tags = [
+      {
+        id: 1,
+        name: 'Tag A',
+        children: [{ id: 2, name: 'Tag B', children: [] }],
+      },
+      {
+        id: 2,
+        name: 'Tag B',
+        children: [{ id: 3, name: 'Tag C' }],
+      },
+    ]
+    jest.spyOn(tagService, 'list').mockReturnValue(of({ results: tags } as any))
+    const mergeRequested = new EventEmitter<number>()
+    const modal = {
+      componentInstance: {
+        buttonsEnabled: { set: jest.fn() },
+        mergeRequested,
+      },
+      close: jest.fn(),
+    }
+    jest.spyOn(TestBed.inject(NgbModal), 'open').mockReturnValue(modal as any)
+    const mergeTagsSpy = jest
+      .spyOn(tagService, 'mergeTags')
+      .mockReturnValue(of({ result: 'ok' }))
+
+    component.selectedObjects = new Set([2, 3])
+    component.mergeSelectedTags()
+    mergeRequested.emit(2)
+
+    expect(modal.componentInstance).toMatchObject({
+      tags: [
+        { id: 1, name: 'Tag A' },
+        { id: 2, name: 'Tag B' },
+        { id: 3, name: 'Tag C' },
+      ],
+      sourceTags: [
+        { id: 2, name: 'Tag B' },
+        { id: 3, name: 'Tag C' },
+      ],
+    })
+    expect(mergeTagsSpy).toHaveBeenCalledWith(2, [3])
+  })
+
+  it('should load selected nested tags even when the cached tag list is stale', () => {
+    const httpTestingController = TestBed.inject(HttpTestingController)
+    tagService.listAll().subscribe()
+    httpTestingController
+      .expectOne(
+        (request) =>
+          request.method === 'GET' &&
+          request.params.get('page_size') === '100000'
+      )
+      .flush({ count: 1, results: [{ id: 1, name: 'Tag A', children: [] }] })
+
+    const mergeRequested = new EventEmitter<number>()
+    const modal = {
+      componentInstance: {
+        buttonsEnabled: { set: jest.fn() },
+        mergeRequested,
+      },
+      close: jest.fn(),
+    }
+    jest.spyOn(TestBed.inject(NgbModal), 'open').mockReturnValue(modal as any)
+
+    component.selectedObjects = new Set([2, 3])
+    component.mergeSelectedTags()
+
+    httpTestingController
+      .expectOne(
+        (request) =>
+          request.method === 'GET' &&
+          request.params.get('page_size') === '100000'
+      )
+      .flush({
+        count: 1,
+        results: [
+          {
+            id: 1,
+            name: 'Tag A',
+            children: [
+              {
+                id: 2,
+                name: 'Tag B',
+                children: [{ id: 3, name: 'Tag C' }],
+              },
+            ],
+          },
+        ],
+      })
+
+    expect(modal.componentInstance).toMatchObject({
+      tags: [
+        { id: 1, name: 'Tag A' },
+        { id: 2, name: 'Tag B' },
+        { id: 3, name: 'Tag C' },
+      ],
+      sourceTags: [
+        { id: 2, name: 'Tag B' },
+        { id: 3, name: 'Tag C' },
+      ],
+    })
+
+    mergeRequested.emit(2)
+    httpTestingController
+      .expectOne(
+        (request) =>
+          request.method === 'POST' && request.url.endsWith('/tags/2/merge/')
+      )
+      .flush({ result: 'ok' })
+  })
+
+  it('should not merge when a selected tag is missing from the fresh list', () => {
+    jest
+      .spyOn(tagService, 'list')
+      .mockReturnValue(of({ results: [{ id: 1, name: 'Visible tag' }] } as any))
+    const modalOpenSpy = jest.spyOn(TestBed.inject(NgbModal), 'open')
+
+    component.selectedObjects = new Set([1, 2])
+    component.mergeSelectedTags()
+
+    expect(modalOpenSpy).not.toHaveBeenCalled()
+  })
+
+  it('should not send a merge request when the target is the only selected tag', () => {
+    const tags = [{ id: 1, name: 'Selected target' }]
+    jest.spyOn(tagService, 'list').mockReturnValue(of({ results: tags } as any))
+    const mergeRequested = new EventEmitter<number>()
+    const modal = {
+      componentInstance: {
+        buttonsEnabled: { set: jest.fn() },
+        mergeRequested,
+      },
+      close: jest.fn(),
+    }
+    jest.spyOn(TestBed.inject(NgbModal), 'open').mockReturnValue(modal as any)
+    const mergeTagsSpy = jest
+      .spyOn(tagService, 'mergeTags')
+      .mockReturnValue(of({ result: 'ok' }))
+
+    component.selectedObjects = new Set([1])
+    component.mergeSelectedTags()
+    mergeRequested.emit(1)
+
+    expect(mergeTagsSpy).not.toHaveBeenCalled()
   })
 })

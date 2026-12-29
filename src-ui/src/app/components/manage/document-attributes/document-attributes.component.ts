@@ -162,6 +162,11 @@ export class DocumentAttributesComponent implements OnInit, OnDestroy {
     return instance instanceof ManagementListComponent ? instance : null
   }
 
+  get activeTagList(): TagListComponent | null {
+    const instance = this.activeManagementList
+    return instance instanceof TagListComponent ? instance : null
+  }
+
   get activeCustomFields(): CustomFieldsComponent | null {
     if (!this.customFieldsActive) return null
     const instance = this.activeOutlet?.componentInstance

@@ -1,5 +1,6 @@
 from unittest import mock
 
+from django.contrib.auth.models import Group
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -20,6 +21,187 @@ from paperless_testing.permissions import grant_object
 
 
 class TestTagHierarchyPermissions(APITestCase):
+    def test_merge_requires_change_permission_for_every_source(self) -> None:
+        requester = UserFactory(username="requester")
+        grant_global(requester, "change_tag", "delete_tag", "change_document")
+        self.client.force_authenticate(user=requester)
+        target = TagFactory(owner=requester)
+        permitted_source = TagFactory(owner=requester)
+        denied_source = TagFactory(owner=UserFactory(username="source-owner"))
+        grant_object(requester, denied_source, "delete_tag")
+        document = DocumentFactory(owner=requester)
+        document.tags.add(permitted_source, denied_source)
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [permitted_source.pk, denied_source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert Tag.objects.filter(pk=permitted_source.pk).exists()
+        assert Tag.objects.filter(pk=denied_source.pk).exists()
+        assert set(document.tags.values_list("pk", flat=True)) == {
+            permitted_source.pk,
+            denied_source.pk,
+        }
+        assert not document.tags.filter(pk=target.pk).exists()
+
+    def test_merge_requires_change_permission_for_target(self) -> None:
+        requester = UserFactory(username="requester")
+        grant_global(requester, "change_tag", "delete_tag", "change_document")
+        self.client.force_authenticate(user=requester)
+        source = TagFactory(owner=requester)
+        target = TagFactory(owner=UserFactory(username="target-owner"))
+        grant_object(requester, target, "view_tag")
+        document = DocumentFactory(owner=requester)
+        document.tags.add(source)
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert Tag.objects.filter(pk=source.pk).exists()
+        assert Tag.objects.filter(pk=target.pk).exists()
+        assert document.tags.filter(pk=source.pk).exists()
+        assert not document.tags.filter(pk=target.pk).exists()
+
+    def test_merge_accepts_editable_and_unrestricted_tags(self) -> None:
+        for permission in ("owned", "unowned", "direct", "group", "superuser"):
+            with self.subTest(permission=permission):
+                requester = UserFactory(
+                    username=f"requester-{permission}",
+                    superuser=permission == "superuser",
+                )
+                grant_global(requester, "change_tag", "delete_tag")
+                self.client.force_authenticate(user=requester)
+                if permission == "owned":
+                    owner = requester
+                elif permission == "unowned":
+                    owner = None
+                else:
+                    owner = UserFactory(username=f"owner-{permission}")
+                source = TagFactory(owner=owner)
+                target = TagFactory(owner=owner)
+
+                if permission == "direct":
+                    grant_object(
+                        requester,
+                        source,
+                        "view_tag",
+                        "change_tag",
+                        "delete_tag",
+                    )
+                    grant_object(requester, target, "view_tag", "change_tag")
+                elif permission == "group":
+                    group = Group.objects.create(name=f"group-{permission}")
+                    requester.groups.add(group)
+                    grant_object(
+                        group,
+                        source,
+                        "view_tag",
+                        "change_tag",
+                        "delete_tag",
+                    )
+                    grant_object(group, target, "view_tag", "change_tag")
+
+                response = self.client.post(
+                    f"/api/tags/{target.pk}/merge/",
+                    {"sources": [source.pk]},
+                    format="json",
+                )
+
+                assert response.status_code == status.HTTP_200_OK
+                assert not Tag.objects.filter(pk=source.pk).exists()
+                assert Tag.objects.filter(pk=target.pk).exists()
+
+    def test_merge_requires_delete_permission_for_sources(self) -> None:
+        requester = UserFactory(username="requester")
+        grant_global(requester, "change_tag", "delete_tag")
+        self.client.force_authenticate(user=requester)
+        source = TagFactory(owner=UserFactory(username="source-owner"))
+        grant_object(requester, source, "change_tag")
+        target = TagFactory()
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert Tag.objects.filter(pk=source.pk).exists()
+        assert Tag.objects.filter(pk=target.pk).exists()
+
+    def test_merge_requires_permission_for_surviving_children(self) -> None:
+        requester = UserFactory(username="requester")
+        grant_global(requester, "change_tag", "delete_tag")
+        self.client.force_authenticate(user=requester)
+        source = TagFactory()
+        target = TagFactory()
+        child = TagFactory(owner=UserFactory(username="child-owner"), tn_parent=source)
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert Tag.objects.filter(pk=source.pk, tn_parent__isnull=True).exists()
+        assert Tag.objects.filter(pk=child.pk, tn_parent=source).exists()
+
+    def test_merge_refuses_inaccessible_documents_without_partial_changes(
+        self,
+    ) -> None:
+        requester = UserFactory(username="requester")
+        grant_global(requester, "change_tag", "delete_tag", "change_document")
+        self.client.force_authenticate(user=requester)
+        source = TagFactory()
+        target = TagFactory()
+        accessible_document = DocumentFactory(owner=requester)
+        inaccessible_document = DocumentFactory(owner=UserFactory(username="other"))
+        accessible_document.tags.add(source)
+        inaccessible_document.tags.add(source)
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert Tag.objects.filter(pk=source.pk).exists()
+        assert accessible_document.tags.filter(pk=source.pk).exists()
+        assert not accessible_document.tags.filter(pk=target.pk).exists()
+        assert inaccessible_document.tags.filter(pk=source.pk).exists()
+
+    def test_merge_checks_permissions_for_documents_on_descendant_tags(self) -> None:
+        requester = UserFactory(username="requester")
+        grant_global(requester, "change_tag", "delete_tag", "change_document")
+        self.client.force_authenticate(user=requester)
+        source = TagFactory()
+        target = TagFactory()
+        child = TagFactory(tn_parent=source)
+        grandchild = TagFactory(tn_parent=child)
+        document = DocumentFactory(owner=UserFactory(username="other"))
+        document.tags.add(grandchild)
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert Tag.objects.filter(pk=source.pk).exists()
+        child.refresh_from_db()
+        assert child.tn_parent_id == source.pk
+        assert set(document.tags.values_list("pk", flat=True)) == {grandchild.pk}
+
     def test_delete_checks_descendant_permissions(self) -> None:
         for mode in ("detail", "bulk", "all"):
             for ownership in ("owned", "unowned", "private", "shared", "superuser"):
@@ -225,6 +407,172 @@ class TestTagHierarchy(DirectoriesMixin, APITestCase):
         bulk_edit.modify_tags([self.document.pk], [], [self.parent.pk])
         self.document.refresh_from_db()
         assert self.document.tags.count() == 0
+
+    def test_merge_tags_replaces_sources(self) -> None:
+        target = Tag.objects.create(name="Target")
+        source_one = Tag.objects.create(name="Source one")
+        source_two = Tag.objects.create(name="Source two")
+        already_tagged = Document.objects.create(
+            title="already tagged",
+            content="",
+            checksum="2",
+            mime_type="application/pdf",
+        )
+        already_tagged.tags.add(target, source_one)
+        self.document.tags.add(source_two)
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source_one.pk, source_two.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert not Tag.objects.filter(pk__in=[source_one.pk, source_two.pk]).exists()
+        assert set(already_tagged.tags.values_list("pk", flat=True)) == {target.pk}
+        assert set(self.document.tags.values_list("pk", flat=True)) == {target.pk}
+
+    def test_merge_reparents_surviving_children(self) -> None:
+        source_parent = Tag.objects.create(name="Source parent", tn_parent=self.parent)
+        source_child = Tag.objects.create(name="Source child", tn_parent=source_parent)
+        surviving_child = Tag.objects.create(
+            name="Surviving child",
+            tn_parent=source_child,
+        )
+        another_child = Tag.objects.create(
+            name="Another surviving child",
+            tn_parent=source_parent,
+        )
+        target = Tag.objects.create(name="Target")
+        self.document.add_nested_tags([surviving_child, another_child])
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source_parent.pk, source_child.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        surviving_child.refresh_from_db()
+        another_child.refresh_from_db()
+        assert surviving_child.tn_parent_id == target.pk
+        assert another_child.tn_parent_id == target.pk
+        assert not Tag.objects.filter(
+            pk__in=[source_parent.pk, source_child.pk],
+        ).exists()
+        assert set(self.document.tags.values_list("pk", flat=True)) == {
+            target.pk,
+            surviving_child.pk,
+            another_child.pk,
+            self.parent.pk,
+        }
+
+    def test_merge_reparents_children_and_updates_descendant_documents(self) -> None:
+        source = Tag.objects.create(name="Source")
+        child = Tag.objects.create(name="Merge child", tn_parent=source)
+        grandchild = Tag.objects.create(name="Merge grandchild", tn_parent=child)
+        target = Tag.objects.create(name="Target", tn_parent=self.parent)
+        self.document.add_nested_tags([grandchild])
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        child.refresh_from_db()
+        assert child.tn_parent_id == target.pk
+        assert not Tag.objects.filter(pk=source.pk).exists()
+        assert set(self.document.tags.values_list("pk", flat=True)) == {
+            self.parent.pk,
+            target.pk,
+            child.pk,
+            grandchild.pk,
+        }
+
+    def test_merge_rejects_resulting_hierarchy_over_maximum_depth(self) -> None:
+        target_parent = Tag.objects.create(name="Target parent")
+        target_grandparent = Tag.objects.create(
+            name="Target grandparent",
+            tn_parent=target_parent,
+        )
+        target_great_grandparent = Tag.objects.create(
+            name="Target great grandparent",
+            tn_parent=target_grandparent,
+        )
+        target = Tag.objects.create(
+            name="Target",
+            tn_parent=target_great_grandparent,
+        )
+        source = Tag.objects.create(name="Source")
+        child = Tag.objects.create(name="Depth merge child", tn_parent=source)
+        grandchild = Tag.objects.create(
+            name="Depth merge grandchild",
+            tn_parent=child,
+        )
+        self.document.add_nested_tags([grandchild])
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert Tag.objects.filter(pk=source.pk).exists()
+        child.refresh_from_db()
+        assert child.tn_parent_id == source.pk
+        assert set(self.document.tags.values_list("pk", flat=True)) == {
+            source.pk,
+            child.pk,
+            grandchild.pk,
+        }
+
+    def test_merge_allows_target_to_be_descendant_of_source(self) -> None:
+        source = Tag.objects.create(name="Source", tn_parent=self.parent)
+        target = Tag.objects.create(name="Target", tn_parent=source)
+        surviving_child = Tag.objects.create(
+            name="Surviving descendant-target child",
+            tn_parent=source,
+        )
+        self.document.add_nested_tags([target, surviving_child])
+
+        response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [source.pk]},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        target.refresh_from_db()
+        surviving_child.refresh_from_db()
+        assert target.tn_parent_id == self.parent.pk
+        assert surviving_child.tn_parent_id == target.pk
+        assert not Tag.objects.filter(pk=source.pk).exists()
+        assert set(self.document.tags.values_list("pk", flat=True)) == {
+            self.parent.pk,
+            target.pk,
+            surviving_child.pk,
+        }
+
+    def test_merge_rejects_empty_and_target_source(self) -> None:
+        target = Tag.objects.create(name="Target")
+
+        empty_response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": []},
+            format="json",
+        )
+        self_response = self.client.post(
+            f"/api/tags/{target.pk}/merge/",
+            {"sources": [target.pk]},
+            format="json",
+        )
+
+        assert empty_response.status_code == status.HTTP_400_BAD_REQUEST
+        assert self_response.status_code == status.HTTP_400_BAD_REQUEST
+        assert Tag.objects.filter(pk=target.pk).exists()
 
     def test_workflow_actions(self) -> None:
         workflow = Workflow.objects.create(name="wf", order=0)

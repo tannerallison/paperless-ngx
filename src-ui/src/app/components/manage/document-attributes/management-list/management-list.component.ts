@@ -70,9 +70,9 @@ export abstract class ManagementListComponent<T extends MatchingModel>
   implements OnInit, OnDestroy
 {
   protected service: AbstractNameFilterService<T>
-  private readonly modalService: NgbModal = inject(NgbModal)
+  protected readonly modalService: NgbModal = inject(NgbModal)
   protected editDialogComponent: any
-  private readonly toastService: ToastService = inject(ToastService)
+  protected readonly toastService: ToastService = inject(ToastService)
   private readonly documentListViewService: DocumentListViewService = inject(
     DocumentListViewService
   )
@@ -110,6 +110,10 @@ export abstract class ManagementListComponent<T extends MatchingModel>
 
   public get hasSelection(): boolean {
     return this.selectedObjects.size > 0 || this.allSelectionActive
+  }
+
+  public get hasExplicitSelection(): boolean {
+    return this.selectedObjects.size > 0 && !this.allSelectionActive
   }
 
   public get selectedCount(): number {

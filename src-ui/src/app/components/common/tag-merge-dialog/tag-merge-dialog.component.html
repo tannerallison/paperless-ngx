@@ -1,0 +1,47 @@
+<form (ngSubmit)="merge()">
+  <div class="modal-header">
+    <h4 class="modal-title" id="modal-basic-title" i18n>Merge tags</h4>
+    <button
+      type="button"
+      class="btn-close"
+      aria-label="Close"
+      i18n-aria-label
+      (click)="cancel()"
+    ></button>
+  </div>
+  <div class="modal-body">
+    <p i18n>The selected source tags will be deleted and their documents will be assigned to the target tag.</p>
+    <p class="mb-2" i18n>Source tags:</p>
+    <ul>
+      @for (tag of sourceTagsToMerge; track tag.id) {
+        <li>{{ tag.name }}</li>
+      }
+    </ul>
+    <pngx-input-select
+      title="Target tag"
+      i18n-title
+      [items]="targetTags"
+      [(ngModel)]="targetTagId"
+      name="targetTag"
+    ></pngx-input-select>
+  </div>
+  <div class="modal-footer">
+    <button
+      type="button"
+      class="btn btn-outline-secondary"
+      (click)="cancel()"
+      [disabled]="!buttonsEnabled()"
+      i18n
+    >
+      Cancel
+    </button>
+    <button
+      type="submit"
+      class="btn btn-danger"
+      [disabled]="!canMerge"
+      i18n
+    >
+      Merge
+    </button>
+  </div>
+</form>
