@@ -162,6 +162,18 @@ and similarly, when a tag is removed from a document, all of its child tags are
 also removed. Additionally, assigning a parent to an existing tag will automatically
 update all documents that have this tag assigned, adding the parent tag as well.
 
+To consolidate tags, open **Manage → Tags**, select one or more tags, and choose
+**Merge tags**. Select the target tag to keep; it can be one of the selected tags,
+in which case it is removed from the source list and retained. Documents assigned
+to the remaining source tags are assigned to the target, and those source tags are
+deleted. If the source tags have child tags that are not selected, those children
+are kept and reparented directly to the target. If the target is descended from a
+source tag, it is moved above the outermost source first; any surviving tags on
+that ancestor path are kept alongside the target to prevent a hierarchy cycle.
+The merge is rejected if the resulting hierarchy would exceed the maximum depth.
+You must have permission to edit every source tag and the target tag; unowned tags
+have no edit restrictions.
+
 ### Suggestions and automatic matching
 
 Paperless can assign tags, correspondents, document types and storage paths automatically, using rules or by learning from your existing

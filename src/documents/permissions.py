@@ -101,6 +101,13 @@ class PaperlessObjectPermissions(DjangoObjectPermissions):
             return True  # no owner
 
 
+class PaperlessTagMergePermissions(PaperlessObjectPermissions):
+    perms_map = {
+        **PaperlessObjectPermissions.perms_map,
+        "POST": ["%(app_label)s.change_%(model_name)s"],
+    }
+
+
 class PaperlessAdminPermissions(BasePermission):
     def has_permission(self, request, view):
         return request.user.is_active and request.user.is_staff

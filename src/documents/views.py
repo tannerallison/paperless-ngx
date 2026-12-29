@@ -183,6 +183,7 @@ from documents.permissions import AddEditStoragePathPermissions
 from documents.permissions import PaperlessAdminPermissions
 from documents.permissions import PaperlessNotePermissions
 from documents.permissions import PaperlessObjectPermissions
+from documents.permissions import PaperlessTagMergePermissions
 from documents.permissions import TrashPermissions
 from documents.permissions import ViewDocumentsPermissions
 from documents.permissions import ViewOcrTemplatesPermissions
@@ -240,6 +241,7 @@ from documents.serialisers import ShareLinkBundleSerializer
 from documents.serialisers import ShareLinkSerializer
 from documents.serialisers import StoragePathSerializer
 from documents.serialisers import StoragePathTestSerializer
+from documents.serialisers import TagMergeSerializer
 from documents.serialisers import TagSerializer
 from documents.serialisers import TaskSerializerV9
 from documents.serialisers import TaskSerializerV10
@@ -698,6 +700,92 @@ class TagViewSet(PermissionsAwareDocumentCountMixin, ModelViewSet[Tag]):
         new_parent = tag.get_parent()
         if new_parent and old_parent != new_parent:
             update_document_parent_tags(tag, new_parent)
+
+    @extend_schema(
+        request=TagMergeSerializer,
+        responses={
+            200: inline_serializer(
+                "TagMergeResponse",
+                fields={"result": serializers.CharField()},
+            ),
+        },
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        permission_classes=(IsAuthenticated, PaperlessTagMergePermissions),
+    )
+    def merge(self, request, pk=None):
+        target = self.get_object()
+        serializer = TagMergeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        source_tags = serializer.validated_data["sources"]
+        source_ids = {tag.pk for tag in source_tags}
+
+        if target.pk in source_ids:
+            raise ValidationError(
+                {"sources": _("The target tag cannot also be a source tag.")},
+            )
+        if not request.user.has_perm("documents.delete_tag"):
+            raise PermissionDenied(_("Insufficient permissions."))
+
+        if (
+            Tag.objects.filter(pk__in=source_ids)
+            .exclude(
+                pk__in=permitted_object_ids(request.user, Tag, "change_tag"),
+            )
+            .exists()
+        ):
+            raise PermissionDenied(_("Insufficient permissions."))
+
+        if (
+            Tag.objects.filter(pk__in=source_ids)
+            .exclude(
+                pk__in=permitted_object_ids(request.user, Tag, "delete_tag"),
+            )
+            .exists()
+        ):
+            raise PermissionDenied(_("Insufficient permissions."))
+
+        plan = bulk_edit.build_tag_merge_plan(source_ids, target.pk)
+        if bulk_edit.tag_merge_exceeds_depth(plan):
+            raise ValidationError(
+                {
+                    "sources": _(
+                        "The merge would exceed the maximum tag nesting depth.",
+                    ),
+                },
+            )
+
+        child_ids = plan.changed_tag_ids - {target.pk}
+        if (
+            Tag.objects.filter(pk__in=child_ids)
+            .exclude(
+                pk__in=permitted_object_ids(request.user, Tag, "change_tag"),
+            )
+            .exists()
+        ):
+            raise PermissionDenied(_("Insufficient permissions."))
+
+        affected_document_ids = Document.tags.through.objects.filter(
+            tag_id__in=source_ids | plan.affected_tag_ids,
+        ).values_list("document_id", flat=True)
+        if Document.global_objects.filter(pk__in=affected_document_ids).exists() and (
+            not request.user.has_perm("documents.change_document")
+            or Document.global_objects.filter(pk__in=affected_document_ids)
+            .exclude(
+                pk__in=permitted_document_ids(
+                    request.user,
+                    perm="change_document",
+                    include_deleted=True,
+                ),
+            )
+            .exists()
+        ):
+            raise PermissionDenied(_("Insufficient permissions."))
+
+        bulk_edit.merge_tags(source_ids, target.pk)
+        return Response({"result": "OK"})
 
 
 @extend_schema_view(**generate_object_with_permissions_schema(DocumentTypeSerializer))

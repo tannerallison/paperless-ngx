@@ -242,6 +242,30 @@ Version-aware endpoints:
 - `PATCH /api/documents/{id}/versions/{version_id}/`: updates the `version_label` of a specific version.
 - `DELETE /api/documents/{root_id}/versions/{version_id}/`: deletes a non-root version.
 
+## Tag merging
+
+To merge one or more source tags into a target tag, send a `POST` request to
+`/api/tags/{target_id}/merge/` with the source tag IDs:
+
+```json
+{
+  "sources": [12, 34]
+}
+```
+
+The target tag must not be included in `sources`, and at least one source is
+required. Documents assigned to any source are assigned to the target (without
+creating duplicate assignments), then the source tags are deleted. Surviving
+children of source tags are reparented directly to the target. If the target is
+descended from a source, it is moved above the outermost source first to avoid a
+cycle; surviving tags on that ancestor path are kept alongside the target.
+Merges that would exceed the maximum tag nesting depth are rejected.
+The request requires permission to change every source tag and the target tag,
+as well as the affected documents and any surviving child tags that need to be
+reparented. Unowned tags have no edit restrictions. The source tags must also be
+deletable by the requester.
+On success, the response is `{ "result": "OK" }`.
+
 ## Permissions
 
 All objects (documents, tags, etc.) allow setting object-level permissions

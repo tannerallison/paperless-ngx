@@ -1,6 +1,6 @@
 import { HttpTestingController } from '@angular/common/http/testing'
 import { TestBed } from '@angular/core/testing'
-import { Subscription } from 'rxjs'
+import { Observable, Subscription } from 'rxjs'
 import { environment } from 'src/environments/environment'
 import {
   AbstractNameFilterService,
@@ -120,6 +120,27 @@ export const commonAbstractNameFilterPaperlessServiceTests = (
       })
       req.flush([])
     })
+
+    if (endpoint === 'tags') {
+      test('should send source IDs to the selected tag merge endpoint', () => {
+        const targetId = 3
+        const sourceIds = [1, 2]
+        const tagService = service as AbstractNameFilterService<any> & {
+          mergeTags: (
+            target: number,
+            sources: number[]
+          ) => Observable<{ result: string }>
+        }
+        subscription = tagService.mergeTags(targetId, sourceIds).subscribe()
+
+        const req = httpTestingController.expectOne(
+          `${environment.apiBaseUrl}${endpoint}/${targetId}/merge/`
+        )
+        expect(req.request.method).toEqual('POST')
+        expect(req.request.body).toEqual({ sources: sourceIds })
+        req.flush({ result: 'OK' })
+      })
+    }
   })
 
   beforeEach(() => {

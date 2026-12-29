@@ -700,6 +700,19 @@ class TagSerializer(MatchingModelSerializer, OwnedObjectSerializer):
         return super().validate(attrs)
 
 
+class TagMergeSerializer(serializers.Serializer):
+    sources = serializers.PrimaryKeyRelatedField(
+        many=True,
+        queryset=Tag.objects.all(),
+        allow_empty=False,
+    )
+
+    def validate_sources(self, sources):
+        if len({source.pk for source in sources}) != len(sources):
+            raise serializers.ValidationError(_("Source tags must be unique."))
+        return sources
+
+
 class CorrespondentField(serializers.PrimaryKeyRelatedField[Correspondent]):
     def get_queryset(self):
         return Correspondent.objects.all()

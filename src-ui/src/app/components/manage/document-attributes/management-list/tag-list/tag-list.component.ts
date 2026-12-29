@@ -2,12 +2,11 @@ import { NgClass, NgTemplateOutlet } from '@angular/common'
 import { Component, inject } from '@angular/core'
 import { FormsModule, ReactiveFormsModule } from '@angular/forms'
 import { RouterModule } from '@angular/router'
-import {
-  NgbDropdownModule,
-  NgbPaginationModule,
-} from '@ng-bootstrap/ng-bootstrap'
+import { NgbDropdownModule, NgbPaginationModule } from '@ng-bootstrap/ng-bootstrap'
+import { takeUntil } from 'rxjs/operators'
 import { BootstrapIconComponent } from 'src/app/components/common/bootstrap-icon/bootstrap-icon.component'
 import { TagEditDialogComponent } from 'src/app/components/common/edit-dialog/tag-edit-dialog/tag-edit-dialog.component'
+import { TagMergeDialogComponent } from 'src/app/components/common/tag-merge-dialog/tag-merge-dialog.component'
 import { FILTER_HAS_TAGS_ALL } from 'src/app/data/filter-rule-type'
 import { Tag } from 'src/app/data/tag'
 import { IfPermissionsDirective } from 'src/app/directives/if-permissions.directive'
@@ -34,9 +33,11 @@ import { ManagementListComponent } from '../management-list.component'
   ],
 })
 export class TagListComponent extends ManagementListComponent<Tag> {
+  private readonly tagService = inject(TagService)
+
   constructor() {
     super()
-    this.service = inject(TagService)
+    this.service = this.tagService
     this.editDialogComponent = TagEditDialogComponent
     this.filterRuleType = FILTER_HAS_TAGS_ALL
     this.typeName = $localize`tag`
@@ -87,5 +88,81 @@ export class TagListComponent extends ManagementListComponent<Tag> {
       }
     }
     return ids
+  }
+
+  mergeSelectedTags(): void {
+    if (!this.hasExplicitSelection) return
+
+    const sourceIds = Array.from(this.selectedObjects)
+    this.tagService
+      .list(1, 100000)
+      .pipe(takeUntil(this.unsubscribeNotifier))
+      .subscribe({
+        next: (result) => {
+          const tags = this.flattenTags(result.results)
+          const sources = tags.filter((tag) => sourceIds.includes(tag.id))
+          if (sources.length !== sourceIds.length) {
+            this.toastService.showError(
+              $localize`Could not load the selected tags for merging.`
+            )
+            return
+          }
+
+          const modal = this.modalService.open(TagMergeDialogComponent, {
+            backdrop: 'static',
+          })
+          const dialog = modal.componentInstance as TagMergeDialogComponent
+          dialog.tags = tags
+          dialog.sourceTags = sources
+          dialog.mergeRequested
+            .pipe(takeUntil(this.unsubscribeNotifier))
+            .subscribe((targetId) => {
+              const sourceTagIds = sourceIds.filter((id) => id !== targetId)
+              if (!sourceTagIds.length) return
+
+              dialog.buttonsEnabled.set(false)
+              this.tagService
+                .mergeTags(targetId, sourceTagIds)
+                .pipe(takeUntil(this.unsubscribeNotifier))
+                .subscribe({
+                  next: () => {
+                    modal.close()
+                    this.toastService.showSuccess(
+                      $localize`Tags merged successfully.`
+                    )
+                    this.reloadData()
+                  },
+                  error: (error) => {
+                    dialog.buttonsEnabled.set(true)
+                    this.toastService.showError(
+                      $localize`Error merging tags.`,
+                      error
+                    )
+                  },
+                })
+            })
+        },
+        error: (error) => {
+          this.toastService.showError(
+            $localize`Error loading tags for merging.`,
+            error
+          )
+        },
+      })
+  }
+
+  private flattenTags(tags: Tag[]): Tag[] {
+    const flattened: Tag[] = []
+    const seenIds = new Set<number>()
+    const visit = (tag: Tag) => {
+      if (tag.id == null || !seenIds.has(tag.id)) {
+        flattened.push(tag)
+        if (tag.id != null) seenIds.add(tag.id)
+      }
+      tag.children?.forEach(visit)
+    }
+
+    tags.forEach(visit)
+    return flattened
   }
 }
